@@ -1,0 +1,521 @@
+
+#include <iostream>
+#include <vector>
+#include <iomanip>
+#include <cmath>
+#include <cstdlib>
+#include <string>
+
+#include <cuda_runtime.h>
+#include <cublas_v2.h>
+#include <cusolverDn.h>
+
+using namespace std;
+
+// ========================================
+// Error Checking
+// ========================================
+
+#define CUDA_CHECK(call) do { \
+    cudaError_t err = (call); \
+    if (err != cudaSuccess) { \
+        cerr << "CUDA Error: " << cudaGetErrorString(err) << endl; \
+        exit(EXIT_FAILURE); \
+    } \
+} while (0)
+
+#define BLAS_CHECK(call) do { \
+    cublasStatus_t status = (call); \
+    if (status != CUBLAS_STATUS_SUCCESS) { \
+        cerr << "cuBLAS Error: " << status << endl; \
+        exit(EXIT_FAILURE); \
+    } \
+} while (0)
+
+#define SOLVER_CHECK(call) do { \
+    cusolverStatus_t status = (call); \
+    if (status != CUSOLVER_STATUS_SUCCESS) { \
+        cerr << "cuSOLVER Error: " << status << endl; \
+        exit(EXIT_FAILURE); \
+    } \
+} while (0)
+
+// ========================================
+// GPU Kernels
+// ========================================
+
+// Addition, Subtraction, Scalar Multiplication
+__global__ void basicKernel(
+    const double *A,
+    const double *B,
+    double *C,
+    int total,
+    int operation,
+    double scalar)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (i < total) {
+        if (operation == 0)
+            C[i] = A[i] + B[i];
+
+        else if (operation == 1)
+            C[i] = A[i] - B[i];
+
+        else
+            C[i] = A[i] * scalar;
+    }
+}
+
+// Transpose
+__global__ void transposeKernel(
+    const double *A,
+    double *C,
+    int n)
+{
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+
+    if (row < n && col < n) {
+        C[col + row * n] = A[row + col * n];
+    }
+}
+
+// Determinant from LU decomposition
+__global__ void detKernel(
+    const double *LU,
+    const int *pivot,
+    const int *info,
+    double *det,
+    int n)
+{
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+
+        if (*info != 0) {
+            *det = 0.0;
+            return;
+        }
+
+        double result = 1.0;
+
+        for (int i = 0; i < n; i++) {
+            result *= LU[i + i * n];
+
+            if (pivot[i] != i + 1)
+                result = -result;
+        }
+
+        *det = result;
+    }
+}
+
+// ========================================
+// GPU Timer (Seconds)
+// ========================================
+
+template <typename F>
+double timer(F operation)
+{
+    cudaEvent_t start, stop;
+
+    CUDA_CHECK(cudaEventCreate(&start));
+    CUDA_CHECK(cudaEventCreate(&stop));
+
+    CUDA_CHECK(cudaEventRecord(start));
+
+    operation();
+
+    CUDA_CHECK(cudaEventRecord(stop));
+    CUDA_CHECK(cudaEventSynchronize(stop));
+
+    float milliseconds = 0.0f;
+
+    CUDA_CHECK(cudaEventElapsedTime(
+        &milliseconds, start, stop));
+
+    CUDA_CHECK(cudaEventDestroy(start));
+    CUDA_CHECK(cudaEventDestroy(stop));
+
+    return milliseconds / 1000.0;
+}
+
+// ========================================
+// Create Non-Symmetric Matrix
+// ========================================
+
+void createMatrix(
+    vector<double>& A,
+    int n,
+    double diagonal,
+    int seed)
+{
+    for (int col = 0; col < n; col++) {
+        for (int row = 0; row < n; row++) {
+
+            if (row == col) {
+                A[row + col * n] = diagonal;
+            }
+            else {
+                A[row + col * n] =
+                    0.0001 * ((row * 3 + col * 5 + seed) % 7 + 1);
+            }
+        }
+    }
+}
+
+// ========================================
+// Check Solver Information
+// ========================================
+
+void checkSolverInfo(int *dInfo)
+{
+    int info = 0;
+
+    CUDA_CHECK(cudaMemcpy(
+        &info,
+        dInfo,
+        sizeof(int),
+        cudaMemcpyDeviceToHost));
+
+    if (info != 0) {
+        cerr << "Matrix operation failed. Info = "
+             << info << endl;
+        exit(EXIT_FAILURE);
+    }
+}
+
+// ========================================
+// Main Program
+// ========================================
+
+int main()
+{
+    // Select GPU
+    CUDA_CHECK(cudaSetDevice(0));
+
+    cudaDeviceProp prop;
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+
+    cout << "============================================\n";
+    cout << "       CUDA MATRIX PERFORMANCE TEST\n";
+    cout << "============================================\n";
+    cout << "GPU: " << prop.name << endl;
+    cout << "============================================\n\n";
+
+    // Create library handles
+    cublasHandle_t blas;
+    cusolverDnHandle_t solver;
+
+    BLAS_CHECK(cublasCreate(&blas));
+    SOLVER_CHECK(cusolverDnCreate(&solver));
+
+    // Matrix sizes
+    int sizes[] = {
+        3, 8, 16, 32, 64, 128, 256, 512, 1024
+    };
+
+    double scalar = 2.0;
+    double alpha = 1.0;
+    double beta = 0.0;
+
+    const int threads = 256;
+
+    // Table header
+    cout << fixed << setprecision(9);
+
+    cout << left
+         << setw(8)  << "Size"
+         << setw(14) << "Add"
+         << setw(14) << "Subtract"
+         << setw(14) << "Scalar"
+         << setw(14) << "Det"
+         << setw(14) << "Transpose"
+         << setw(14) << "Inverse"
+         << setw(14) << "A x B"
+         << setw(14) << "A x BT"
+         << setw(14) << "Diff"
+         << endl;
+
+    cout << string(126, '-') << endl;
+
+    // ====================================
+    // Test each matrix size
+    // ====================================
+
+    for (int n : sizes)
+    {
+        int total = n * n;
+        size_t bytes = total * sizeof(double);
+
+        // Create matrices on CPU
+        vector<double> A(total);
+        vector<double> B(total);
+        vector<double> identity(total, 0.0);
+
+        createMatrix(A, n, 1.5, 0);
+        createMatrix(B, n, 1.3, 2);
+
+        for (int i = 0; i < n; i++)
+            identity[i + i * n] = 1.0;
+
+        // Allocate GPU memory
+        double *dA, *dB, *dC;
+        double *dLU, *dInv, *dTrans;
+        double *dWork, *dDet;
+
+        int *dPivot, *dInfo;
+
+        CUDA_CHECK(cudaMalloc(&dA, bytes));
+        CUDA_CHECK(cudaMalloc(&dB, bytes));
+        CUDA_CHECK(cudaMalloc(&dC, bytes));
+        CUDA_CHECK(cudaMalloc(&dLU, bytes));
+        CUDA_CHECK(cudaMalloc(&dInv, bytes));
+        CUDA_CHECK(cudaMalloc(&dTrans, bytes));
+        CUDA_CHECK(cudaMalloc(&dDet, sizeof(double)));
+
+        CUDA_CHECK(cudaMalloc(&dPivot, n * sizeof(int)));
+        CUDA_CHECK(cudaMalloc(&dInfo, sizeof(int)));
+
+        // Copy data to GPU
+        CUDA_CHECK(cudaMemcpy(
+            dA, A.data(), bytes, cudaMemcpyHostToDevice));
+
+        CUDA_CHECK(cudaMemcpy(
+            dB, B.data(), bytes, cudaMemcpyHostToDevice));
+
+        CUDA_CHECK(cudaMemcpy(
+            dInv, identity.data(), bytes,
+            cudaMemcpyHostToDevice));
+
+        int blocks = (total + threads - 1) / threads;
+
+        dim3 block2D(16, 16);
+        dim3 grid2D(
+            (n + 15) / 16,
+            (n + 15) / 16
+        );
+
+        // Allocate cuSOLVER workspace
+        int workspaceSize = 0;
+
+        SOLVER_CHECK(cusolverDnDgetrf_bufferSize(
+            solver, n, n, dLU, n, &workspaceSize));
+
+        CUDA_CHECK(cudaMalloc(
+            &dWork, workspaceSize * sizeof(double)));
+
+        // ====================================
+        // Warm-up GPU before timing
+        // ====================================
+
+        basicKernel<<<blocks, threads>>>(
+            dA, dB, dC, total, 0, scalar);
+
+        basicKernel<<<blocks, threads>>>(
+            dA, dB, dC, total, 1, scalar);
+
+        basicKernel<<<blocks, threads>>>(
+            dA, dB, dC, total, 2, scalar);
+
+        transposeKernel<<<grid2D, block2D>>>(
+            dA, dTrans, n);
+
+        // Warm-up matrix multiplication
+        BLAS_CHECK(cublasDgemm(
+            blas,
+            CUBLAS_OP_N, CUBLAS_OP_N,
+            n, n, n,
+            &alpha, dA, n,
+            dB, n,
+            &beta, dC, n));
+
+        BLAS_CHECK(cublasDgemm(
+            blas,
+            CUBLAS_OP_N, CUBLAS_OP_T,
+            n, n, n,
+            &alpha, dA, n,
+            dB, n,
+            &beta, dC, n));
+
+        // Warm-up determinant and inverse
+        CUDA_CHECK(cudaMemcpy(
+            dLU, dA, bytes, cudaMemcpyDeviceToDevice));
+
+        SOLVER_CHECK(cusolverDnDgetrf(
+            solver, n, n, dLU, n,
+            dWork, dPivot, dInfo));
+
+        detKernel<<<1, 1>>>(
+            dLU, dPivot, dInfo, dDet, n);
+
+        checkSolverInfo(dInfo);
+
+        CUDA_CHECK(cudaMemcpy(
+            dLU, dA, bytes, cudaMemcpyDeviceToDevice));
+
+        SOLVER_CHECK(cusolverDnDgetrf(
+            solver, n, n, dLU, n,
+            dWork, dPivot, dInfo));
+
+        CUDA_CHECK(cudaMemcpy(
+            dInv, identity.data(), bytes,
+            cudaMemcpyHostToDevice));
+
+        SOLVER_CHECK(cusolverDnDgetrs(
+            solver, CUBLAS_OP_N, n, n,
+            dLU, n, dPivot, dInv, n, dInfo));
+
+        checkSolverInfo(dInfo);
+
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        // ====================================
+        // Variables for operation times
+        // ====================================
+
+        double tAdd, tSub, tScalar;
+        double tDet, tTranspose, tInverse;
+        double tAB, tABT;
+
+        // 1. Addition
+        tAdd = timer([&]() {
+            basicKernel<<<blocks, threads>>>(
+                dA, dB, dC, total, 0, scalar);
+            CUDA_CHECK(cudaGetLastError());
+        });
+
+        // 2. Subtraction
+        tSub = timer([&]() {
+            basicKernel<<<blocks, threads>>>(
+                dA, dB, dC, total, 1, scalar);
+            CUDA_CHECK(cudaGetLastError());
+        });
+
+        // 3. Scalar Multiplication
+        tScalar = timer([&]() {
+            basicKernel<<<blocks, threads>>>(
+                dA, dB, dC, total, 2, scalar);
+            CUDA_CHECK(cudaGetLastError());
+        });
+
+        // 4. Determinant
+        tDet = timer([&]() {
+
+            CUDA_CHECK(cudaMemcpy(
+                dLU, dA, bytes,
+                cudaMemcpyDeviceToDevice));
+
+            SOLVER_CHECK(cusolverDnDgetrf(
+                solver, n, n, dLU, n,
+                dWork, dPivot, dInfo));
+
+            detKernel<<<1, 1>>>(
+                dLU, dPivot, dInfo, dDet, n);
+
+            CUDA_CHECK(cudaGetLastError());
+        });
+
+        checkSolverInfo(dInfo);
+
+        // 5. Transpose
+        tTranspose = timer([&]() {
+            transposeKernel<<<grid2D, block2D>>>(
+                dA, dTrans, n);
+            CUDA_CHECK(cudaGetLastError());
+        });
+
+        // 6. Inverse
+        tInverse = timer([&]() {
+
+            CUDA_CHECK(cudaMemcpy(
+                dLU, dA, bytes,
+                cudaMemcpyDeviceToDevice));
+
+            SOLVER_CHECK(cusolverDnDgetrf(
+                solver, n, n, dLU, n,
+                dWork, dPivot, dInfo));
+
+            CUDA_CHECK(cudaMemcpy(
+                dInv, identity.data(), bytes,
+                cudaMemcpyHostToDevice));
+
+            SOLVER_CHECK(cusolverDnDgetrs(
+                solver, CUBLAS_OP_N, n, n,
+                dLU, n, dPivot, dInv, n, dInfo));
+        });
+
+        checkSolverInfo(dInfo);
+
+        // 7. Matrix Multiplication A x B
+        tAB = timer([&]() {
+            BLAS_CHECK(cublasDgemm(
+                blas,
+                CUBLAS_OP_N, CUBLAS_OP_N,
+                n, n, n,
+                &alpha,
+                dA, n,
+                dB, n,
+                &beta,
+                dC, n));
+        });
+
+        // 8. Matrix Multiplication A x B Transpose
+        tABT = timer([&]() {
+            BLAS_CHECK(cublasDgemm(
+                blas,
+                CUBLAS_OP_N, CUBLAS_OP_T,
+                n, n, n,
+                &alpha,
+                dA, n,
+                dB, n,
+                &beta,
+                dC, n));
+        });
+
+        // 9. Difference between multiplication times
+        double diff = fabs(tAB - tABT);
+
+        // ====================================
+        // Display results
+        // ====================================
+
+        cout << left
+             << setw(8)  << n
+             << setw(14) << tAdd
+             << setw(14) << tSub
+             << setw(14) << tScalar
+             << setw(14) << tDet
+             << setw(14) << tTranspose
+             << setw(14) << tInverse
+             << setw(14) << tAB
+             << setw(14) << tABT
+             << setw(14) << diff
+             << endl;
+
+        // ====================================
+        // Free GPU memory
+        // ====================================
+
+        CUDA_CHECK(cudaFree(dA));
+        CUDA_CHECK(cudaFree(dB));
+        CUDA_CHECK(cudaFree(dC));
+        CUDA_CHECK(cudaFree(dLU));
+        CUDA_CHECK(cudaFree(dInv));
+        CUDA_CHECK(cudaFree(dTrans));
+        CUDA_CHECK(cudaFree(dWork));
+        CUDA_CHECK(cudaFree(dDet));
+        CUDA_CHECK(cudaFree(dPivot));
+        CUDA_CHECK(cudaFree(dInfo));
+    }
+
+    // Destroy library handles
+    BLAS_CHECK(cublasDestroy(blas));
+    SOLVER_CHECK(cusolverDnDestroy(solver));
+
+    cout << "\n============================================\n";
+    cout << "          TEST COMPLETED\n";
+    cout << "============================================\n";
+
+    return 0;
+}
